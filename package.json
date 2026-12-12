@@ -1,6 +1,6 @@
 {
   "name": "@mangufaf/lake",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "A lightweight, configurable search and ranking engine for TypeScript.",
   "keywords": [
     "lake",
@@ -33,7 +33,8 @@
   "scripts": {
     "build": "bun build.ts && dts-bundle-generator --no-check -o dist/index.d.ts src/index.ts",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "bun run typecheck && bun run build"
+    "prepublishOnly": "bun run typecheck && bun run build",
+    "test": "bun pruebas/lake-relevance-tests.ts && bun pruebas/lake-limit-tests.ts && bun pruebas/lake-abort-tests.ts"
   },
   "publishConfig": {
     "access": "public"

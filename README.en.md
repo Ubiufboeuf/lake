@@ -184,6 +184,51 @@ const lake = createLake<Product>({
 - A zero or negative weight excludes a field from scoring.
 - `minScore` filters ranked results (default: `1`).
 
+## Matching and relevance
+
+Lake normalizes case, whitespace, accents (preserving ñ), and punctuation at the edges of text terms. Quantities with recognized units are treated as a single term: `16 GB` and `16gb`, `230 V` and `230v` are equivalent. Lake does not convert units or split arbitrary model identifiers such as `S22` or `DDR5`.
+
+A multi-term query requires every term to match a distinct token, even across fields. Complete phrases receive an additional bonus. Field weights still determine the final score; absolute `score` values may change between engine versions and are not relevance percentages.
+
+### Codes and identifiers
+
+Explicitly declare fields containing codes to allow literal fragments without fuzzy matching identifiers:
+
+```ts
+const lake = createLake<Product>({
+  indexed: [{ origin: 'catalog', items: products }],
+  fields: ['title', 'category', 'sku'],
+  codeFields: ['sku'],
+  weights: { id: 0, title: 10, category: 3, sku: 15 }
+})!
+
+await lake.query('128') // Can match a code such as S22-128
+await lake.query('128', { matchMode: 'exact' }) // Complete terms only
+```
+
+- Codes retain literal punctuation, leading zeros and internal separators; matching is case- and accent-insensitive. Store codes as strings when leading zeros matter.
+- A complete code scores higher than a prefix or internal fragment **within the same field**. Fragments require at least three characters. Code fields never use typo tolerance.
+- Include code fields in `fields` as well when they should retrieve local candidates. `codeFields` does not replace `fields` or field weights. Multiple codes in a field are separated by whitespace.
+- In text fields, terms containing digits do not accept fuzzy matches or arbitrary numeric fragments. A recognized quantity can partially match its standalone number or unit, but a query such as `16gb` requires that complete quantity.
+
+### Search modes
+
+Use `matchMode` on each query to control matching tolerance:
+
+| Mode | Allowed matches |
+| --- | --- |
+| `exact` | Complete normalized terms. |
+| `partial` | Exact matches, text prefixes, recognized quantity parts and code fragments. |
+| `fuzzy` (default) | All of the above plus typo tolerance in text. |
+
+```ts
+await lake.query('galaxi s22', { matchMode: 'fuzzy' })
+await lake.query('galax', { matchMode: 'partial' })
+await lake.query('galaxy s22', { matchMode: 'exact' })
+```
+
+Modes restrict match types, not field importance. `minScore` remains a weighted score threshold independent of mode. The role of `fields` as a local candidate filter is unchanged; to obtain the same results as an external source, index the same fields that can contribute to scoring.
+
 ## Deduplication
 
 This example reuses `products` and the `api` source from the preceding sections.
@@ -235,6 +280,7 @@ const results = await lake.query('s23', { limit: 5 })
 | `indexed` | `SearchResults[]` | `[]` | Documents to index in memory. |
 | `sources` | `Source[]` | `[]` | Synchronous or asynchronous source functions. |
 | `fields` | `(keyof T)[]` | Automatic detection | Fields used to retrieve indexed candidates. |
+| `codeFields` | `(keyof T)[]` | `[]` | Code fields with literal and partial matching. |
 | `weights` | Object or function | `id: 10, title: 7` | Field importance for scoring. |
 | `duplicated` | `{ key?, join, resolve }` | No deduplication | Rules to merge duplicate results. |
 | `minScore` | `number` | `1` | Minimum score required to return a result. |
@@ -247,6 +293,7 @@ If both `indexed` and `sources` are empty, `createLake()` returns `null`.
 | Option | Type | Description |
 | --- | --- | --- |
 | `limit` | `number` | Maximum number of results; non-negative integer. |
+| `matchMode` | `MatchMode` | `exact`, `partial` or `fuzzy` (default). |
 | `onUpdate` | `(results: ScoredItem[]) => void` | Called with updated partial results. |
 | `onError` | `(error: unknown, sourceIndex: number) => void` | Called for individual source failures. |
 
@@ -259,7 +306,7 @@ Replaces the indexed collection with new `SearchResults[]` groups.
 ## Tests and performance
 
 ```bash
-bun pruebas/lake-limit-tests.ts
+bun run test
 bun pruebas/lake-stress-suite.ts --full
 ```
 

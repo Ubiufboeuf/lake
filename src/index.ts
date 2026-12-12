@@ -3,6 +3,9 @@
 import { deduplicate } from './deduplicate'
 import { rank } from './rank'
 import { buildIndex } from './search-index'
+import type { MatchMode } from './matching'
+
+export type { MatchMode } from './matching'
 
 export type Source = (query: string, signal?: AbortSignal) => SearchResults | Promise<SearchResults>
 
@@ -37,6 +40,8 @@ export interface LakeProps<T extends SearchItem> {
   sources?: Source[]
   indexed?: SearchResults[]
   fields?: (keyof T)[]
+  /** Campos de identificadores: admiten fragmentos literales, nunca fuzzy. */
+  codeFields?: (keyof T)[]
   duplicated?: Duplicated
   weights?: Weights<T>
   minScore?: number
@@ -48,6 +53,8 @@ export type QueryOptions = {
   limit?: number
   /** Cancela la búsqueda actual y se transmite a las fuentes. */
   signal?: AbortSignal
+  /** Tipo de coincidencia permitido; fuzzy por defecto. */
+  matchMode?: MatchMode
   onUpdate?: (results: ScoredItem[]) => void
   onError?: (error: unknown, sourceIndex: number) => void
 }
@@ -108,6 +115,7 @@ export function createLake<T extends SearchItem> ({
   sources = [],
   indexed = [],
   fields,
+  codeFields = [],
   duplicated,
   weights = DEFAULT_WEIGHTS as Weights<T>,
   minScore = 1,
@@ -133,15 +141,20 @@ export function createLake<T extends SearchItem> ({
     return [...keys]
   }
 
+  const codeFieldSet = new Set(codeFields.map(String))
+
   let index = indexed.length
-    ? buildIndex<T>(indexed, getFields(indexed))
+    ? buildIndex<T>(indexed, getFields(indexed), codeFieldSet)
     : null
 
   return {
-    query: async (query: string, { onUpdate, onError, limit, signal }: QueryOptions = {}) => {
+    query: async (query: string, { onUpdate, onError, limit, signal, matchMode = 'fuzzy' }: QueryOptions = {}) => {
       signal?.throwIfAborted()
       if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
         throw new RangeError('limit debe ser un entero no negativo')
+      }
+      if (matchMode !== 'exact' && matchMode !== 'partial' && matchMode !== 'fuzzy') {
+        throw new RangeError('matchMode debe ser exact, partial o fuzzy')
       }
       if (!query.trim()) {
         onUpdate?.([])
@@ -150,12 +163,12 @@ export function createLake<T extends SearchItem> ({
       }
 
       // Consultamos el índice antes de esperar respuestas externas.
-      const resultsList: SearchResults[] = index?.search(query) ?? []
+      const resultsList: SearchResults[] = index?.search(query, matchMode) ?? []
 
       const getResults = (): ScoredItem[] => {
         // Con deduplicación, resolve() puede modificar puntuaciones y resultados.
         // Por eso debemos deduplicar el conjunto completo antes de aplicar limit.
-        const ranked = rank<T>(query, resultsList, weights, duplicated ? undefined : limit)
+        const ranked = rank<T>(query, resultsList, weights, duplicated ? undefined : limit, { codeFields: codeFieldSet, matchMode })
         const unique = deduplicate(ranked, duplicated)
         const valid = unique.filter(result => result.score >= minScore)
 
@@ -166,9 +179,10 @@ export function createLake<T extends SearchItem> ({
 
       const notify = () => {
         signal?.throwIfAborted()
+        if (!onUpdate) return
         const results = getResults()
         signal?.throwIfAborted()
-        onUpdate?.(results)
+        onUpdate(results)
       }
 
       // La primera actualización permite mostrar resultados indexados de inmediato.
@@ -205,7 +219,7 @@ export function createLake<T extends SearchItem> ({
 
     reindex: (data: SearchResults[]) => {
       index = data.length
-        ? buildIndex<T>(data, getFields(data))
+        ? buildIndex<T>(data, getFields(data), codeFieldSet)
         : null
     }
   }

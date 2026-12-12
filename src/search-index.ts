@@ -1,13 +1,8 @@
 import type { SearchItem, SearchResults } from '.'
-import { normalize } from './normalize'
-import { fuzzy } from './fuzzy'
+import { searchTerms, splitQuantity, type SearchTerm } from './normalize'
+import { matchToken, prepareValue, type MatchMode, type PreparedValue } from './matching'
 
 export const PREPARED_DOCUMENTS = Symbol('lake.preparedDocuments')
-
-export type PreparedValue = {
-  normalized: string
-  tokens: string[]
-}
 
 export type PreparedDocument = {
   // Los nombres de los campos se comparten entre documentos con el mismo esquema.
@@ -37,10 +32,13 @@ function bigrams (value: string): string[] {
 
 export function buildIndex<T extends SearchItem> (
   resultsList: SearchResults[],
-  fields: (keyof T)[]
+  fields: (keyof T)[],
+  codeFields: ReadonlySet<string> = new Set()
 ) {
   const documents: Document[] = []
   const postings = new Map<string, Set<number>>()
+  const quantityPostings = new Map<string, Set<string>>()
+  const codePostings = new Map<string, Set<number>>()
   const gramIndex = new Map<string, Set<string>>()
 
   // Internar valores frecuentes evita duplicar tokens normalizados entre artículos.
@@ -49,13 +47,13 @@ export function buildIndex<T extends SearchItem> (
   const schemaPool = new Map<string, string[]>()
   const VALUE_POOL_LIMIT = 65_536
 
-  function prepareValue (raw: string): PreparedValue {
-    const cached = valuePool.get(raw)
+  function getPreparedValue (raw: string, isCode: boolean): PreparedValue {
+    const key = (isCode ? 'c:' : 't:') + raw
+    const cached = valuePool.get(key)
     if (cached) return cached
 
-    const normalized = normalize(raw)
-    const prepared = { normalized, tokens: normalized ? normalized.split(/\s+/) : [] }
-    if (valuePool.size < VALUE_POOL_LIMIT) valuePool.set(raw, prepared)
+    const prepared = prepareValue(raw, isCode)
+    if (valuePool.size < VALUE_POOL_LIMIT) valuePool.set(key, prepared)
     return prepared
   }
 
@@ -71,7 +69,7 @@ export function buildIndex<T extends SearchItem> (
       for (const [key, value] of Object.entries(item)) {
         if (typeof value !== 'string' && typeof value !== 'number') continue
 
-        const prepared = prepareValue(String(value))
+        const prepared = getPreparedValue(String(value), codeFields.has(key))
         fieldKeys.push(key)
         fieldValues.push(prepared)
         preparedValues.set(key, prepared)
@@ -85,73 +83,101 @@ export function buildIndex<T extends SearchItem> (
       }
       documents.push({ item, origin, prepared: { keys: sharedKeys, values: fieldValues } })
 
-      const tokens = new Set<string>()
       for (const field of fields) {
         const rawValue = (item as T)[field]
         if (typeof rawValue !== 'string' && typeof rawValue !== 'number') continue
 
-        // Los valores no enumerables también podían participar en el índice anterior.
-        const prepared = preparedValues.get(String(field)) ?? prepareValue(String(rawValue))
+        const key = String(field)
+        const isCode = codeFields.has(key)
+        const prepared = preparedValues.get(key) ?? getPreparedValue(String(rawValue), isCode)
+        const vocabulary = isCode ? codePostings : postings
+
         for (const token of prepared.tokens) {
-          if (token) tokens.add(token)
-        }
-      }
+          let ids = vocabulary.get(token)
+          if (!ids) {
+            ids = new Set()
+            vocabulary.set(token, ids)
 
-      for (const token of tokens) {
-        if (!postings.has(token)) {
-          postings.set(token, new Set())
+            const quantity = isCode ? undefined : splitQuantity(token)
+            if (quantity) {
+              for (const part of quantity) {
+                if (!quantityPostings.has(part)) quantityPostings.set(part, new Set())
+                quantityPostings.get(part)!.add(token)
+              }
+            }
 
-          if (token.length >= 3 && !/\d/.test(token)) {
-            for (const gram of bigrams(token)) {
-              if (!gramIndex.has(gram)) gramIndex.set(gram, new Set())
-              gramIndex.get(gram)!.add(token)
+            if (!isCode && token.length >= 3 && !/\d/.test(token)) {
+              for (const gram of bigrams(token)) {
+                if (!gramIndex.has(gram)) gramIndex.set(gram, new Set())
+                gramIndex.get(gram)!.add(token)
+              }
             }
           }
-        }
 
-        postings.get(token)!.add(documentId)
+          ids.add(documentId)
+        }
       }
     }
   }
 
-  function findToken (token: string): Set<number> {
+  function findToken ({ text: token, code }: SearchTerm, mode: MatchMode): Set<number> {
     const matches = new Set<number>()
 
-    const add = (word: string) => {
-      for (const id of postings.get(word) ?? []) matches.add(id)
+    const add = (ids?: Set<number>) => {
+      for (const id of ids ?? []) matches.add(id)
     }
 
-    add(token)
+    add(postings.get(token))
+    add(codePostings.get(code))
+    if (mode === 'exact') return matches
 
-    if (!/\d/.test(token)) {
-      for (const word of postings.keys()) {
-        if (word !== token && word.startsWith(token)) add(word)
+    for (const word of quantityPostings.get(token) ?? []) add(postings.get(word))
+
+    if (token && !/\d/.test(token)) {
+      for (const [word, ids] of postings) {
+        if (word.startsWith(token)) add(ids)
       }
     }
 
-    if (token.length >= 3 && !/\d/.test(token)) {
+    if (mode === 'fuzzy' && token.length >= 3 && !/\d/.test(token)) {
       const candidates = new Set<string>()
 
       for (const gram of bigrams(token)) {
         for (const word of gramIndex.get(gram) ?? []) candidates.add(word)
       }
 
+      // Una transposición puede destruir hasta tres bigramas. Si el presupuesto
+      // de edición permite perderlos todos, el índice de bigramas por sí solo
+      // no garantiza recuperar la coincidencia (ej. abcd / acbd).
+      for (const word of postings.keys()) {
+        if (word.length < 3 || /\d/.test(word)) continue
+        const maxDistance = Math.floor(Math.max(token.length, word.length) * 0.25)
+        if (Math.abs(token.length - word.length) > maxDistance) continue
+        if (token.length - 1 <= 3 * maxDistance) candidates.add(word)
+      }
+
       for (const word of candidates) {
-        if (word !== token && fuzzy(token, word) > 0) add(word)
+        if (matchToken(token, word, mode) > 0) add(postings.get(word))
+      }
+    }
+
+    if (code.length >= 3) {
+      for (const [word, ids] of codePostings) {
+        if (matchToken(code, word, mode, true) > 0) add(ids)
       }
     }
 
     return matches
   }
 
-  function search (query: string): SearchResults[] {
-    const queryTokens = [...new Set(normalize(query).split(/\s+/).filter(Boolean))]
+  function search (query: string, mode: MatchMode = 'fuzzy'): SearchResults[] {
+    const queryTokens = searchTerms(query)
     if (!queryTokens.length) return []
 
     let matchedIds: Set<number> | undefined
 
     for (const token of queryTokens) {
-      const tokenMatches = findToken(token)
+      const tokenMatches = findToken(token, mode)
       if (!tokenMatches.size) return []
 
       matchedIds = matchedIds
@@ -163,7 +189,7 @@ export function buildIndex<T extends SearchItem> (
 
     const grouped = new Map<string, PreparedSearchResults>()
 
-    for (const id of matchedIds ?? []) {
+    for (const id of [...(matchedIds ?? [])].sort((a, b) => a - b)) {
       const { item, origin, prepared } = documents[id]
 
       let group = grouped.get(origin)
@@ -184,6 +210,6 @@ export function buildIndex<T extends SearchItem> (
   return {
     search,
     size: documents.length,
-    vocabularySize: postings.size
+    vocabularySize: postings.size + codePostings.size
   }
 }

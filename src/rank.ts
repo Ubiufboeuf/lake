@@ -1,38 +1,86 @@
 import type { SearchResults, ScoredItem, Weights, SearchItem } from '.'
-import { fuzzy } from './fuzzy'
-import { normalize } from './normalize'
+import { matchToken, prepareValue, type MatchMode, type PreparedValue } from './matching'
+import { searchTerms } from './normalize'
 import { PREPARED_DOCUMENTS, type PreparedDocument, type PreparedSearchResults } from './search-index'
 
-type Token = {
+type MatchingOptions = {
+  codeFields?: ReadonlySet<string>
+  matchMode?: MatchMode
+}
+
+type WeightedField = {
+  value: PreparedValue
+  weight: number
+  isCode: boolean
+}
+
+type TokenScore = (queryIndex: number, value: string, weight: number, isCode: boolean) => number
+
+type WeightedToken = {
   value: string
   weight: number
+  isCode: boolean
 }
 
 export function rank<T extends SearchItem> (
   query: string,
   resultsList: SearchResults[],
   weights: Weights<T> | undefined,
-  limit?: number
+  limit?: number,
+  { codeFields = new Set(), matchMode = 'fuzzy' }: MatchingOptions = {}
 ): ScoredItem[] {
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
     throw new RangeError('limit debe ser un entero no negativo')
   }
   if (limit === 0) return []
 
-  const normalizedQuery = normalize(query)
-  if (!normalizedQuery) return []
+  const queryTokens = searchTerms(query)
+  if (!queryTokens.length) return []
 
-  const queryTokens = normalizedQuery.split(/\s+/)
-  const multipleWords = queryTokens.length > 1
-  const tokenHasDigits = queryTokens.map(token => /\d/.test(token))
-
-  // Caché local a cada consulta: una misma palabra del catálogo no necesita
-  // repetir cientos o miles de veces el cálculo fuzzy.
-  const matchCache = queryTokens.map(() => new Map<string, number>())
-  // Límite por búsqueda para no acumular todos los campos de catálogos enormes.
-  const valueCache = new Map<string, { normalized: string; tokens: string[] }>()
+  const textQuery = queryTokens.map(term => term.text).join(' ')
+  const codeQuery = queryTokens.map(term => term.code).join(' ')
+  const textCache = queryTokens.map(() => new Map<string, number>())
+  const codeCache = queryTokens.map(() => new Map<string, number>())
+  const valueCache = new Map<string, PreparedValue>()
   const results: ScoredItem[] = []
   const topK = limit === undefined ? null : new TopK(limit)
+
+  function getTokenScore (queryIndex: number, value: string, weight: number, isCode: boolean): number {
+    const cache = (isCode ? codeCache : textCache)[queryIndex]
+    let score = cache.get(value)
+
+    if (score === undefined) {
+      const term = queryTokens[queryIndex]
+      score = matchToken(isCode ? term.code : term.text, value, matchMode, isCode)
+      cache.set(value, score)
+    }
+
+    return score * weight
+  }
+
+  function getPreparedDocument (item: SearchItem): PreparedDocument {
+    const keys: string[] = []
+    const values: PreparedValue[] = []
+
+    for (const [key, value] of Object.entries(item)) {
+      if (typeof value !== 'string' && typeof value !== 'number') continue
+
+      const raw = String(value)
+      const isCode = codeFields.has(key)
+      const cacheKey = (isCode ? 'c:' : 't:') + raw
+      let prepared = valueCache.get(cacheKey)
+
+      if (!prepared) {
+        prepared = prepareValue(raw, isCode)
+        if (valueCache.size < 16_384) valueCache.set(cacheKey, prepared)
+      }
+
+      keys.push(key)
+      values.push(prepared)
+    }
+
+    return { keys, values }
+  }
 
   for (const group of resultsList) {
     const { items, origin } = group
@@ -40,29 +88,31 @@ export function rank<T extends SearchItem> (
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i]
-      const score = prepared?.[i]
-        ? calculatePreparedScore(
-            normalizedQuery,
-            queryTokens,
-            multipleWords,
-            tokenHasDigits,
-            matchCache,
-            prepared[i],
-            item,
-            origin,
-            weights
-          )
-        : calculateScore(
-            normalizedQuery,
-            queryTokens,
-            multipleWords,
-            tokenHasDigits,
-            matchCache,
-            valueCache,
-            item,
-            origin,
-            weights
-          )
+      const document = prepared?.[i] ?? getPreparedDocument(item)
+      const fieldWeights = typeof weights === 'function' ? weights(item as T, origin) : weights
+      let score = 0
+      const fields: WeightedField[] = []
+
+      for (let fi = 0; fi < document.keys.length; fi++) {
+        const key = document.keys[fi]
+        const weight = fieldWeights?.[key as keyof T] ?? 1
+        const value = document.values[fi]
+        if (!(weight > 0) || !Number.isFinite(weight) || !value.tokens.length) continue
+
+        const isCode = codeFields.has(key)
+        if (queryTokens.length === 1) {
+          // Evita construir listas temporales para una búsqueda de un término.
+          for (const token of value.tokens) {
+            score = Math.max(score, getTokenScore(0, token, weight, isCode))
+          }
+        } else {
+          fields.push({ value, weight, isCode })
+        }
+      }
+
+      if (queryTokens.length > 1) {
+        score = calculateScore(textQuery, codeQuery, queryTokens.length, fields, getTokenScore)
+      }
 
       if (score > 0) {
         const result = { item, origin, score }
@@ -133,89 +183,63 @@ class TopK {
   }
 }
 
-function calculateScore<T extends SearchItem> (
-  query: string,
-  queryTokens: string[],
-  multipleWords: boolean,
-  tokenHasDigits: boolean[],
-  matchCache: Map<string, number>[],
-  valueCache: Map<string, { normalized: string; tokens: string[] }>,
-  item: SearchItem,
-  origin: string,
-  weights: Weights<T> | undefined
+function calculateScore (
+  textQuery: string,
+  codeQuery: string,
+  queryCount: number,
+  fields: WeightedField[],
+  getTokenScore: TokenScore
 ): number {
-  const fieldWeights = typeof weights === 'function'
-    ? weights(item as T, origin)
-    : weights
-
-  const tokens: Token[] = []
+  let tokenCount = 0
   let phraseBonus = 0
 
-  for (const [key, value] of Object.entries(item)) {
-    if (typeof value !== 'string' && typeof value !== 'number') continue
+  for (const { value, weight, isCode } of fields) {
+    tokenCount += value.tokens.length
 
-    const weight = fieldWeights?.[key as keyof T] ?? 1
-    if (weight <= 0) continue
-
-    const rawValue = String(value)
-    let cached = valueCache.get(rawValue)
-    if (!cached) {
-      const normalized = normalize(rawValue)
-      cached = { normalized, tokens: normalized.split(/\s+/) }
-      if (typeof value === 'string' && valueCache.size < 16_384) {
-        valueCache.set(rawValue, cached)
-      }
-    }
-
-    const normalizedValue = cached.normalized
-    if (!normalizedValue) continue
-
-    for (const token of cached.tokens) {
-      if (token) tokens.push({ value: token, weight })
-    }
-
-    if (multipleWords) {
-      if (normalizedValue === query) {
-        phraseBonus = Math.max(phraseBonus, 100 * weight)
-      } else if (normalizedValue.includes(query)) {
-        phraseBonus = Math.max(phraseBonus, 50 * weight)
-      }
+    // Solo las frases completas reciben la bonificación, no subcadenas que
+    // empiezan o terminan a mitad de una palabra.
+    const query = isCode ? codeQuery : textQuery
+    if (value.normalized === query) {
+      phraseBonus = Math.max(phraseBonus, 100 * weight)
+    } else if (` ${value.normalized} `.includes(` ${query} `)) {
+      phraseBonus = Math.max(phraseBonus, 50 * weight)
     }
   }
 
-  let score = 0
+  if (tokenCount < queryCount) return 0
+
   const used = new Set<number>()
+  let score = 0
 
-  for (let qi = 0; qi < queryTokens.length; qi++) {
-    const queryToken = queryTokens[qi]
-    const cache = matchCache[qi]
-
-    let bestScore = 0
+  for (let qi = 0; qi < queryCount; qi++) {
     let bestIndex = -1
+    let bestScore = 0
 
-    for (let i = 0; i < tokens.length; i++) {
-      if (used.has(i)) continue
-      const token = tokens[i]
+    let tokenIndex = 0
 
-      let matchScore = cache.get(token.value)
-      if (matchScore === undefined) {
-        matchScore = queryToken === token.value
-          ? 100
-          : !tokenHasDigits[qi] && token.value.startsWith(queryToken)
-            ? 70
-            : fuzzy(queryToken, token.value)
-        cache.set(token.value, matchScore)
-      }
+    for (const { value, weight, isCode } of fields) {
+      for (const token of value.tokens) {
+        const index = tokenIndex++
+        if (used.has(index)) continue
+        const tokenScore = getTokenScore(qi, token, weight, isCode)
 
-      const weightedScore = matchScore * token.weight
-
-      if (weightedScore > bestScore) {
-        bestScore = weightedScore
-        bestIndex = i
+        if (tokenScore > bestScore) {
+          bestScore = tokenScore
+          bestIndex = index
+        }
       }
     }
 
-    if (bestIndex === -1) return 0
+    // Si la elección voraz consumió un token que otro término necesita,
+    // buscamos una asignación alternativa antes de descartar el documento.
+    if (bestIndex === -1) {
+      const tokens: WeightedToken[] = []
+      for (const { value, weight, isCode } of fields) {
+        for (const token of value.tokens) tokens.push({ value: token, weight, isCode })
+      }
+      const reassignedScore = assignTokens(queryCount, tokens, getTokenScore)
+      return reassignedScore > 0 ? reassignedScore + phraseBonus : 0
+    }
 
     used.add(bestIndex)
     score += bestScore
@@ -224,85 +248,43 @@ function calculateScore<T extends SearchItem> (
   return score + phraseBonus
 }
 
-/**
- * Versión de cálculo para candidatos indexados: normalización y tokenización
- * realizadas una sola vez por documento en buildIndex().
- */
-function calculatePreparedScore<T extends SearchItem> (
-  query: string,
-  queryTokens: string[],
-  multipleWords: boolean,
-  tokenHasDigits: boolean[],
-  matchCache: Map<string, number>[],
-  prepared: PreparedDocument,
-  item: SearchItem,
-  origin: string,
-  weights: Weights<T> | undefined
+function assignTokens (
+  queryCount: number,
+  tokens: WeightedToken[],
+  getTokenScore: TokenScore
 ): number {
-  const fieldWeights = typeof weights === 'function'
-    ? weights(item as T, origin)
-    : weights
+  const candidates = Array.from({ length: queryCount }, (_, qi) => tokens
+    .map(({ value, weight, isCode }, index) => ({ index, score: getTokenScore(qi, value, weight, isCode) }))
+    .filter(candidate => candidate.score > 0)
+    .sort((a, b) => b.score - a.score))
 
-  const { keys, values } = prepared
-  const effectiveWeights: number[] = []
-  let phraseBonus = 0
+  // Cada token del documento puede satisfacer un solo término de la consulta.
+  const owners = new Map<number, number>()
 
-  for (let fi = 0; fi < values.length; fi++) {
-    const value = values[fi]
-    const weight = fieldWeights?.[keys[fi] as keyof T] ?? 1
-    effectiveWeights.push(weight)
-    if (weight <= 0 || !value.normalized) continue
+  function assign (queryIndex: number, visited: Set<number>): boolean {
+    for (const { index } of candidates[queryIndex]) {
+      if (visited.has(index)) continue
+      visited.add(index)
 
-    if (multipleWords) {
-      if (value.normalized === query) {
-        phraseBonus = Math.max(phraseBonus, 100 * weight)
-      } else if (value.normalized.includes(query)) {
-        phraseBonus = Math.max(phraseBonus, 50 * weight)
+      const owner = owners.get(index)
+      if (owner === undefined || assign(owner, visited)) {
+        owners.set(index, queryIndex)
+        return true
       }
     }
+
+    return false
+  }
+
+  for (let qi = 0; qi < queryCount; qi++) {
+    if (!assign(qi, new Set())) return 0
   }
 
   let score = 0
-  const used = multipleWords ? new Set<number>() : null
-
-  for (let qi = 0; qi < queryTokens.length; qi++) {
-    const queryToken = queryTokens[qi]
-    const cache = matchCache[qi]
-    let bestScore = 0
-    let bestIndex = -1
-    let tokenIndex = 0
-
-    for (let fi = 0; fi < values.length; fi++) {
-      const preparedValue = values[fi]
-      const weight = effectiveWeights[fi]
-      if (weight <= 0 || !preparedValue.normalized) continue
-
-      for (const value of preparedValue.tokens) {
-        const index = tokenIndex++
-        if (used?.has(index)) continue
-
-        let matchScore = cache.get(value)
-        if (matchScore === undefined) {
-          matchScore = queryToken === value
-            ? 100
-            : !tokenHasDigits[qi] && value.startsWith(queryToken)
-              ? 70
-              : fuzzy(queryToken, value)
-          cache.set(value, matchScore)
-        }
-
-        const weightedScore = matchScore * weight
-        if (weightedScore > bestScore) {
-          bestScore = weightedScore
-          bestIndex = index
-        }
-      }
-    }
-
-    if (bestIndex === -1) return 0
-    used?.add(bestIndex)
-    score += bestScore
+  for (const [tokenIndex, queryIndex] of owners) {
+    const { value, weight, isCode } = tokens[tokenIndex]
+    score += getTokenScore(queryIndex, value, weight, isCode)
   }
 
-  return score + phraseBonus
+  return score
 }

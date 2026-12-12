@@ -174,10 +174,13 @@ export function generateStressMocks (
         }
       })
 
-      return (_query: string) => ({
-        origin,
-        items
-      })
+      return (_query: string) => {
+        void _query
+        return {
+          origin,
+          items
+        }
+      }
     }
   )
 

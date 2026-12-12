@@ -184,6 +184,51 @@ const lake = createLake<Product>({
 - Un peso `0` o negativo excluye ese campo del cálculo de puntuación.
 - `minScore` filtra los resultados después del ranking (valor predeterminado: `1`).
 
+## Coincidencias y relevancia
+
+Lake normaliza mayúsculas, espacios, acentos (conservando la ñ) y la puntuación al principio o al final de los términos de texto. Las cantidades con unidades reconocidas se tratan como un solo término: `16 GB` y `16gb`, `230 V` y `230v` son equivalentes. No se convierten unidades ni se separan modelos arbitrarios como `S22` o `DDR5`.
+
+Una consulta de varios términos exige que todos coincidan con tokens distintos, aunque estén en campos diferentes. Las frases completas reciben una bonificación adicional. Los pesos siguen determinando la puntuación final; los valores absolutos de `score` pueden cambiar entre versiones del motor y no representan porcentajes de relevancia.
+
+### Códigos e identificadores
+
+Declará explícitamente los campos que contienen códigos para admitir fragmentos literales sin aplicar fuzzy a identificadores:
+
+```ts
+const lake = createLake<Product>({
+  indexed: [{ origin: 'catalogo', items: products }],
+  fields: ['title', 'category', 'sku'],
+  codeFields: ['sku'],
+  weights: { id: 0, title: 10, category: 3, sku: 15 }
+})!
+
+await lake.query('128') // Puede encontrar un código como S22-128
+await lake.query('128', { matchMode: 'exact' }) // Solo términos completos
+```
+
+- Los códigos conservan su puntuación literal, ceros iniciales y separadores internos; la comparación no distingue mayúsculas ni acentos. Guardalos como strings si los ceros iniciales son importantes.
+- Un código completo obtiene mayor puntuación que un prefijo o fragmento interior **en el mismo campo**. Los fragmentos necesitan al menos tres caracteres. Los campos de código no admiten errores tipográficos.
+- Incluí los campos de códigos también en `fields` si deben recuperar candidatos locales. `codeFields` no reemplaza `fields` ni sus pesos. Los valores con varios códigos se separan por espacios.
+- En campos de texto, los términos que contienen dígitos no admiten fuzzy ni fragmentos numéricos arbitrarios. Una cantidad reconocida puede coincidir parcialmente con su número o unidad aislados, pero una consulta como `16gb` exige esa cantidad completa.
+
+### Modos de búsqueda
+
+Usá `matchMode` en cada consulta para controlar la tolerancia:
+
+| Modo | Coincidencias permitidas |
+| --- | --- |
+| `exact` | Términos completos normalizados. |
+| `partial` | Exactas, prefijos de texto, partes de cantidades reconocidas y fragmentos de códigos. |
+| `fuzzy` (predeterminado) | Todo lo anterior y tolerancia a errores tipográficos en texto. |
+
+```ts
+await lake.query('galaxi s22', { matchMode: 'fuzzy' })
+await lake.query('galax', { matchMode: 'partial' })
+await lake.query('galaxy s22', { matchMode: 'exact' })
+```
+
+Los modos restringen los tipos de coincidencia, no la importancia de los campos. `minScore` sigue siendo un umbral de puntuación ponderada, independiente del modo. El comportamiento de `fields` como filtro de candidatos locales se mantiene; para obtener los mismos resultados de una fuente externa, indexá los mismos campos que pueden aportar puntuación.
+
 ## Deduplicación
 
 En este ejemplo se reutilizan `products` y la fuente `api` de las secciones anteriores.
@@ -235,6 +280,7 @@ const results = await lake.query('s23', { limit: 5 })
 | `indexed` | `SearchResults[]` | `[]` | Documentos que se indexan en memoria. |
 | `sources` | `Source[]` | `[]` | Funciones síncronas o asíncronas de consulta. |
 | `fields` | `(keyof T)[]` | Detección automática | Campos para recuperar candidatos indexados. |
+| `codeFields` | `(keyof T)[]` | `[]` | Campos de códigos con coincidencia literal y parcial. |
 | `weights` | Objeto o función | `id: 10, title: 7` | Importancia de los campos en el ranking. |
 | `duplicated` | `{ key?, join, resolve }` | Sin deduplicación | Reglas para combinar coincidencias. |
 | `minScore` | `number` | `1` | Puntuación mínima para devolver resultados. |
@@ -247,6 +293,7 @@ Si no se configura ninguna fuente ni grupo indexado, `createLake()` devuelve `nu
 | Opción | Tipo | Descripción |
 | --- | --- | --- |
 | `limit` | `number` | Máximo de resultados; entero no negativo. |
+| `matchMode` | `MatchMode` | `exact`, `partial` o `fuzzy` (por defecto). |
 | `onUpdate` | `(results: ScoredItem[]) => void` | Recibe el ranking parcial actualizado. |
 | `onError` | `(error: unknown, sourceIndex: number) => void` | Recibe errores de fuentes individuales. |
 
@@ -259,7 +306,7 @@ Reemplaza la colección indexada con nuevos grupos `SearchResults[]`.
 ## Pruebas y rendimiento
 
 ```bash
-bun pruebas/lake-limit-tests.ts
+bun run test
 bun pruebas/lake-stress-suite.ts --full
 ```
 
